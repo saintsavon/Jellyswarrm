@@ -34,6 +34,8 @@ pub(crate) fn build_router(
     session_store: SqliteStore,
     addr: SocketAddr,
 ) -> Router {
+    // Read operator files once at startup, never on the request path.
+    std::sync::LazyLock::force(&super::assets::CUSTOM_ASSETS);
     let session_layer = SessionManagerLayer::new(session_store)
         .with_secure(false)
         .with_same_site(tower_sessions::cookie::SameSite::Lax)

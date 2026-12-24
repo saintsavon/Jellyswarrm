@@ -85,6 +85,28 @@ If Jellyfin rejects a saved password, automatic sign-in for that mapping pauses 
 
 ---
 
+### Customizing the bundled web client
+
+Set `JELLYSWARRM_WEB_CUSTOM_DIR` to an absolute directory containing
+`custom.css`, `custom.js`, or both. Jellyswarrm reads these optional files
+once at startup and links them from the bundled Jellyfin Web client, not
+the management UI. JavaScript runs as a deferred script after the bundled
+scripts. Empty files, symlinks and non-regular files are ignored.
+
+For Docker, mount a dedicated directory read-only:
+
+```yaml
+environment:
+  JELLYSWARRM_WEB_CUSTOM_DIR: /web-custom
+volumes:
+  - ./web-custom:/web-custom:ro
+```
+
+Both files are **public**. Never include secrets. Only trusted operators
+should be able to write this directory: scripts run with the viewer's
+same-origin privileges and can access session tokens. Restart after edits;
+unset the variable and restart to restore the stock client.
+
 ### Unauthenticated requests
 
 Requests that have no dedicated route in Jellyswarrm go to the catch-all and are forwarded to a backend server. Requests that carry a valid Jellyswarrm access token (a login token or API key issued by the proxy) are forwarded for any path. The token can be in `Authorization` or `X-Emby-Authorization` with `Token=`, in `X-Emby-Token` or `X-MediaBrowser-Token`, or in the `api_key` query parameter. A token the proxy does not recognise gets a local `401`, the same answer Jellyfin gives for an invalid token, so clients with a stale session are sent back to the login screen. Requests **without** a token are forwarded only when the path is one of the endpoints Jellyfin serves anonymously. Every other unauthenticated request gets a local `404` and never reaches a backend. This stops internet scanners from probing backends through the proxy. Without it, backend admins can see the proxy's IP as the attacker, and fail2ban can ban it.

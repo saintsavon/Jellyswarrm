@@ -1,15 +1,19 @@
 //! Serve embedded web assets and the root index, preserving exact `/web` lookup semantics.
 use crate::servers::ServerStorageService;
 use axum::{
-    body::Body,
+    body::{Body, Bytes},
     extract::{Request, State},
     http::StatusCode,
     response::Response,
 };
 use percent_encoding::percent_decode_str;
 use rust_embed::RustEmbed;
-use std::sync::{Arc, LazyLock};
-use tracing::{debug, error};
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{Arc, LazyLock},
+};
+use tracing::{debug, error, warn};
 #[derive(RustEmbed)]
 #[folder = "static/"]
 pub(crate) struct Asset;
@@ -47,6 +51,75 @@ fn embedded_version() -> Option<JellyfinUiVersion> {
 pub(crate) static JELLYFIN_UI_VERSION: LazyLock<Option<JellyfinUiVersion>> =
     LazyLock::new(embedded_version);
 
+type CustomAssets = HashMap<&'static str, Bytes>;
+
+pub(super) static CUSTOM_ASSETS: LazyLock<CustomAssets> = LazyLock::new(|| {
+    let Some(dir) = std::env::var_os("JELLYSWARRM_WEB_CUSTOM_DIR") else {
+        return CustomAssets::new();
+    };
+    let dir = Path::new(&dir);
+    if !dir.is_absolute() || !dir.is_dir() {
+        warn!(
+            "JELLYSWARRM_WEB_CUSTOM_DIR must be an absolute directory; web customization disabled"
+        );
+        return CustomAssets::new();
+    }
+    let Some(index) = Asset::get("index.html") else {
+        warn!("Cannot customize web client: missing embedded index.html");
+        return CustomAssets::new();
+    };
+    custom_assets(dir, &String::from_utf8_lossy(&index.data))
+});
+
+fn custom_assets(dir: &Path, html: &str) -> CustomAssets {
+    let mut assets = CustomAssets::new();
+    let Some(end) = html.find("</head>") else {
+        warn!("Cannot customize web client: missing </head>");
+        return assets;
+    };
+    let mut tags = String::new();
+    for (name, tag) in [
+        ("custom.css", r#"<link rel="stylesheet" href="custom.css">"#),
+        ("custom.js", r#"<script defer src="custom.js"></script>"#),
+    ] {
+        let path = dir.join(name);
+        match path.symlink_metadata() {
+            Ok(meta) if meta.is_file() => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            _ => {
+                warn!("Skipping inaccessible or non-regular {name}");
+                continue;
+            }
+        }
+        match std::fs::read(path) {
+            Ok(data) if !data.is_empty() => {
+                assets.insert(name, Bytes::from(data));
+                tags.push_str(tag);
+            }
+            Ok(_) => (),
+            Err(e) => warn!("Cannot read {name}: {e}"),
+        }
+    }
+    if !assets.is_empty() {
+        let mut index = html.to_owned();
+        index.insert_str(end, &tags);
+        assets.insert("index.html", Bytes::from(index));
+    }
+    assets
+}
+
+fn custom_response(name: &str) -> Option<Response<Body>> {
+    let bytes = CUSTOM_ASSETS.get(name)?;
+    let mime = mime_guess::from_path(name).first_or_octet_stream();
+    Some(
+        Response::builder()
+            .header("Content-Type", mime.as_ref())
+            .header("Cache-Control", "no-store")
+            .body(Body::from(bytes.clone()))
+            .expect("static web asset headers are valid"),
+    )
+}
+
 pub(super) async fn index_handler(
     State(state): State<Arc<ServerStorageService>>,
     _req: Request,
@@ -68,6 +141,9 @@ pub(super) async fn index_handler(
             })?)
     } else {
         // Servers exist, return the index.html page
+        if let Some(response) = custom_response("index.html") {
+            return Ok(response);
+        }
         if let Some(content) = Asset::get("index.html") {
             Ok(Response::builder()
                 .header("Content-Type", "text/html")
@@ -117,6 +193,9 @@ pub(super) fn serve(req: &Request) -> Option<Result<Response<Body>, StatusCode>>
     };
     let path = if path.is_empty() { "index.html" } else { path };
     let decoded_path = normalize_asset_lookup_path(&percent_decode_str(path).decode_utf8_lossy());
+    if let Some(response) = custom_response(&decoded_path) {
+        return Some(Ok(response));
+    }
     if let Some(content) = Asset::get(&decoded_path) {
         let mime = mime_guess::from_path(&decoded_path).first_or_octet_stream();
         return Some(
@@ -135,7 +214,43 @@ pub(super) fn serve(req: &Request) -> Option<Result<Response<Body>, StatusCode>>
 
 #[cfg(test)]
 mod web_asset_path_tests {
-    use super::normalize_asset_lookup_path;
+    use super::{custom_assets, normalize_asset_lookup_path};
+
+    #[test]
+    fn custom_web_files_are_optional_and_only_linked_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let html = "<head></head><body></body>";
+        std::fs::write(root.join("private.txt"), "private").unwrap();
+        assert!(custom_assets(root, html).is_empty());
+
+        for (js, css) in [(true, false), (false, true), (true, true)] {
+            for (name, enabled) in [("custom.js", js), ("custom.css", css)] {
+                std::fs::write(root.join(name), if enabled { name } else { "" }).unwrap();
+            }
+            let assets = custom_assets(root, html);
+            let index = std::str::from_utf8(&assets["index.html"]).unwrap();
+            assert_eq!(assets.len(), 1 + usize::from(js) + usize::from(css));
+            assert_eq!(index.matches("custom.js").count(), usize::from(js));
+            assert_eq!(index.matches("custom.css").count(), usize::from(css));
+            assert!(index.ends_with("</head><body></body>"));
+            for name in assets.keys().filter(|name| **name != "index.html") {
+                assert_eq!(assets[*name], name.as_bytes());
+            }
+        }
+        assert!(custom_assets(root, "<body></body>").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn custom_web_files_do_not_follow_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("private.txt"), "private").unwrap();
+        std::os::unix::fs::symlink("private.txt", root.join("custom.js")).unwrap();
+        std::fs::create_dir(root.join("custom.css")).unwrap();
+        assert!(custom_assets(root, "<head></head>").is_empty());
+    }
 
     #[test]
     fn keeps_root_level_paths_unchanged() {
