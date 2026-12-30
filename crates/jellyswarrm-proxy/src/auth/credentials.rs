@@ -1,9 +1,8 @@
 //! Local credential hashing and verification with bounded off-runtime password work.
 use argon2::{
-    password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
+    password_hash::{phc::PasswordHash, PasswordHasher, PasswordVerifier},
     Argon2,
 };
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::security::{HashedPassword, Password};
@@ -52,11 +51,8 @@ impl LocalCredential {
         if password.as_str().is_empty() {
             Self::Passwordless
         } else {
-            let mut salt = [0u8; 16];
-            rand::rng().fill_bytes(&mut salt);
-            let salt = SaltString::encode_b64(&salt).expect("valid random salt");
             let encoded = Argon2::default()
-                .hash_password(password.as_str().as_bytes(), &salt)
+                .hash_password(password.as_str().as_bytes())
                 .expect("Argon2id password hash")
                 .to_string();
             Self::Argon2(HashedPassword::from_hashed(encoded))
