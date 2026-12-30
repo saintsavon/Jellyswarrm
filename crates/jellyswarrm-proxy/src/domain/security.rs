@@ -143,7 +143,7 @@ impl MappingEncryptionKey {
         let mut nonce_bytes = [0u8; 12];
         rand::rng().fill_bytes(&mut nonce_bytes);
         let ciphertext = cipher
-            .encrypt(Nonce::from_slice(&nonce_bytes), value.as_str().as_bytes())
+            .encrypt(&Nonce::from(nonce_bytes), value.as_str().as_bytes())
             .map_err(|e| EncryptionError::EncryptionFailed(e.to_string()))?;
         let mut result = Vec::with_capacity(nonce_bytes.len() + ciphertext.len());
         result.extend_from_slice(&nonce_bytes);
@@ -158,7 +158,10 @@ impl MappingEncryptionKey {
         }
         let (nonce, ciphertext) = data.split_at(12);
         let plaintext = Aes256Gcm::new(&self.0.into())
-            .decrypt(Nonce::from_slice(nonce), ciphertext)
+            .decrypt(
+                &Nonce::try_from(nonce).map_err(|_| EncryptionError::InvalidNonceSize)?,
+                ciphertext,
+            )
             .map_err(|_| EncryptionError::PasswordDecryptionFailed)?;
         String::from_utf8(plaintext)
             .map(Password)
@@ -225,7 +228,7 @@ pub(crate) fn encrypt_password(
     // Generate a random 12-byte nonce
     let mut nonce_bytes = [0u8; 12];
     rand::rng().fill_bytes(&mut nonce_bytes);
-    let nonce = Nonce::from_slice(&nonce_bytes);
+    let nonce = &Nonce::from(nonce_bytes);
 
     // Encrypt the plaintext
     let plaintext_bytes = plaintext.as_str().as_bytes();
@@ -288,7 +291,7 @@ pub(crate) fn decrypt_password_with_key_material(
     }
 
     let (nonce_bytes, ciphertext) = combined.split_at(12);
-    let nonce = Nonce::from_slice(nonce_bytes);
+    let nonce = &Nonce::try_from(nonce_bytes).map_err(|_| EncryptionError::InvalidNonceSize)?;
 
     // Derive the same key from the provided key material
     let key = derive_key(key_material);

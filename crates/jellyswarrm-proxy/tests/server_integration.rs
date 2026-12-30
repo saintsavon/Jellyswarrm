@@ -104,7 +104,7 @@ async fn key_backend_credential(data: &Path) -> Result<(String, String, String)>
         .unwrap();
     let blob = STANDARD.decode(encrypted)?;
     let token = Aes256Gcm::new(&key.into())
-        .decrypt(Nonce::from_slice(&blob[..12]), &blob[12..])
+        .decrypt(&Nonce::try_from(&blob[..12]).unwrap(), &blob[12..])
         .map_err(|_| anyhow::anyhow!("failed to decrypt fixture credential"))?;
     Ok((url, String::from_utf8(token)?, device))
 }
